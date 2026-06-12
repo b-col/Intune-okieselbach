@@ -9,6 +9,12 @@
 #              added simple PIN check for incrementing and decrementing numbers e.g. 123456 and 654321
 #              language support (see language.json), default is always en-US
 #              changed temp storage location and temp file name
+# - 12/06/2026 Encryption key now dynamically generated instead of being hardcoded with error handling for decryption failure
+#              added check and removal of TPM unlock following successful addition of PIN protector
+#              added simple PIN check for repeating numbers e.g. 111111 and 222222
+#              added maximum PIN length check (partially implemented previously)
+#              updated to load language file from script root
+#              Billy Collins (adminkb.com)
  
 # The script is provided "AS IS" with no warranties.
 
@@ -62,6 +68,17 @@ function Test-DecrementNumber
     return $false
 }
 
+function Test-RepeatedCharacters
+{
+    param (
+        [String]
+        $Text
+    )
+
+    $chars = $Text.ToCharArray()
+    return ($chars | Select-Object -Unique | Measure-Object).Count -eq 1
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -79,7 +96,8 @@ $textboxRetypedPin = New-Object System.Windows.Forms.TextBox
 $textboxNewPin = New-Object System.Windows.Forms.TextBox
 
 $uiLang = $(Get-Culture).Name
-$language = Get-Content language.json -Encoding UTF8 | ConvertFrom-Json
+$languageFile = Join-Path -Path $PSScriptRoot -ChildPath 'language.json'
+$language = Get-Content $languageFile -Encoding UTF8 | ConvertFrom-Json
 # if current UI language is not available, switch to en-US as default
 if ($null -eq $language.$uiLang) {
 	$uiLang = "en-US"
@@ -107,6 +125,7 @@ $formBitLockerStartupPIN_Load = {
 	if ($global:MinimumPIN -isnot [int] -or $global:MinimumPIN -lt 4) {
 		$global:MinimumPIN = 6
 	}
+	$global:MaximumPIN = 20
 	$labelChoosePin.Text = $language.$uiLang.choosePin -f $global:MinimumPIN, $characters #"Choose a PIN that's $global:MinimumPIN-20 $characters long."
 }
 
@@ -114,6 +133,12 @@ $buttonSetPIN_Click = {
 	if ($textboxNewPin.Text.Length -eq 0 -or ($textboxNewPin.Text.Length -gt 0 -and $textboxNewPin.Text.Length -lt $global:MinimumPIN)) {
 		$labelPINIsNotEqual.ForeColor = 'Red'
 		$labelPINIsNotEqual.Text = $language.$uiLang.PinIsNotEqualNotLongEnough #"PIN is not long enough"
+		$labelPINIsNotEqual.Visible = $true
+		return
+	}
+	elseif ($textboxNewPin.Text.Length -gt $global:MaximumPIN) {
+		$labelPINIsNotEqual.ForeColor = 'Red'
+		$labelPINIsNotEqual.Text = $language.$uiLang.PinIsTooLong #"PIN entered is too long"
 		$labelPINIsNotEqual.Visible = $true
 		return
 	}
@@ -127,7 +152,7 @@ $buttonSetPIN_Click = {
 	}
 
 	if ($textboxNewPin.Text -eq $textboxRetypedPin.Text) {
-		if ($(Test-IncrementNumber -NumberString $textboxNewPin.Text) -or $(Test-DecrementNumber -NumberString $textboxNewPin.Text)) {
+		if ($(Test-IncrementNumber -NumberString $textboxNewPin.Text) -or $(Test-DecrementNumber -NumberString $textboxNewPin.Text) -or $(Test-RepeatedCharacters -Text $textboxNewPin.Text)) {
 			$labelPINIsNotEqual.ForeColor = 'Red'
 			$labelPINIsNotEqual.Text = $language.$uiLang.PinIsTooSimple #"PIN is too simple"
 			$labelPINIsNotEqual.Visible = $true
@@ -136,14 +161,19 @@ $buttonSetPIN_Click = {
 
 		$labelPINIsNotEqual.Visible = $false
 		
-		# using DPAPI with a random generated shared 256-bit key to encrypt the PIN
-		$key = (43,155,164,59,21,127,28,43,81,18,198,145,127,51,72,55,39,23,228,166,146,237,41,131,176,14,4,67,230,81,212,214)
+		# Generate a random 256-bit key for encryption
+		$key = @()
+		1..32 | ForEach-Object { $key += Get-Random -Maximum 256 }
+		
 		$secure = ConvertTo-SecureString $textboxNewPin.Text -AsPlainText -Force
 		$encodedText = ConvertFrom-SecureString -SecureString $secure -Key $key
+		
+		# Store key and encrypted PIN together in format: [Base64Key]:[EncryptedPIN]
+		$keyBase64 = [Convert]::ToBase64String([byte[]]$key)
+		$combinedData = "{0}:{1}" -f $keyBase64, $encodedText
 
-		#$pathPINFile = $(Join-Path -Path $([Environment]::GetFolderPath("CommonDocuments")) -ChildPath "168ba6df825678e4da1a.tmp")
-		$pathPINFile = $(Join-Path -Path "$env:SystemRoot\tracing" -ChildPath "168ba6df825678e4da1a.tmp")
-		Out-File -FilePath $pathPINFile -InputObject $encodedText -Force
+		$pathPINFile = $(Join-Path -Path "$env:SystemRoot\tracing" -ChildPath "9f3c7b1e4a82d6c0f5b9.tmp")
+		Set-Content -Path $pathPINFile -Value $combinedData -Encoding ASCII -Force
 	
 		$labelPINIsNotEqual.ForeColor = 'MediumBlue'
 		$labelPINIsNotEqual.Text = $language.$uiLang.PinIsNotEqualSettingNow #"Setting valid PIN now..."
